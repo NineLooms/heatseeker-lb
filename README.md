@@ -7,9 +7,13 @@ vertical ladder heatmap, and identifies the structural levels that matter intrad
 
 | Level | Meaning |
 |---|---|
-| **King** | Strongest negative-gamma wall — the flip zone where dealer hedging turns pro-cyclical |
-| **Floor** | Strongest positive-gamma wall — where hedging flows suppress movement (resistance) |
-| **Pillow** | Positive-gamma cushion below spot |
+| **King** | Strike with the largest \|GEX\|, either sign. Positive King = pin / magnet; negative King = acceleration level |
+| **Floor** | Strongest positive-gamma wall *below* spot — support |
+| **Ceiling** | Strongest positive-gamma wall *above* spot — resistance |
+| **Accel** | Strongest negative-gamma wall — flip / acceleration level, where dealer hedging turns pro-cyclical |
+
+Only positive walls are treated as support or resistance. Negative walls are never
+called support: dealers hedge *with* the move there, so they don't hold price.
 
 It also emits a companion script that prints GEX alongside a Black-Scholes-modelled
 VEX (vanna) for cross-confirmation.
@@ -51,7 +55,7 @@ your `PATH`.
 python3 scripts/report_gv.py
 ```
 
-Prints GEX + VEX numbers per strike — King / Floor / Pillow and the levels around spot.
+Prints GEX + VEX numbers per strike — the four nodes (King / Floor / Ceiling / Accel) and the levels around spot.
 
 ```bash
 python3 scripts/heatseeker_gex.py
