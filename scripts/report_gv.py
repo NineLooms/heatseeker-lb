@@ -17,7 +17,7 @@ def _find_longbridge() -> str:
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from heatseeker_gex import find_flip, flip_summary   # FLIP 只维护一份实现
+from heatseeker_gex import find_flip, flip_summary, us_session_date   # 只维护一份实现
 
 LB = _find_longbridge()
 N = 25
@@ -57,7 +57,7 @@ def spot_of(c):
 
 def near_exp(c):
     d = lb(["option", "chain", f"{c}.US"])
-    t = datetime.now(ZoneInfo("America/New_York")).date().isoformat()   # 美东日期，防北京午夜后跳到次日
+    t = us_session_date().isoformat()   # 美东交易日，收盘后顺延
     fut = sorted(r["expiry_date"] for r in d if r.get("expiry_date") and r["expiry_date"] >= t)
     return fut[0]
 
