@@ -1,8 +1,9 @@
 """Pull SPY/QQQ 0DTE, compute real GEX + BS-modelled VEX (vanna).
 Prints structured numbers for the heatseeker chat report (点位 + GEX×VEX).
 Persisted in the skill dir (scratchpad is not durable). Does not write HTML."""
-import json, shutil, subprocess, time, math
+import json, shutil, subprocess, sys, time, math
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from collections import defaultdict
 
@@ -14,6 +15,9 @@ def _find_longbridge() -> str:
         return str(p)
     return shutil.which("longbridge") or str(p)
 
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from heatseeker_gex import find_flip, flip_summary   # FLIP 只维护一份实现
 
 LB = _find_longbridge()
 N = 25
@@ -53,7 +57,7 @@ def spot_of(c):
 
 def near_exp(c):
     d = lb(["option", "chain", f"{c}.US"])
-    t = date.today().isoformat()
+    t = datetime.now(ZoneInfo("America/New_York")).date().isoformat()   # 美东日期，防北京午夜后跳到次日
     fut = sorted(r["expiry_date"] for r in d if r.get("expiry_date") and r["expiry_date"] >= t)
     return fut[0]
 
@@ -153,6 +157,7 @@ for name, code in [("SPY", "SPY"), ("QQQ", "QQQ")]:
     nodes = find_nodes(gex, S)
     print("  节点: " + " · ".join(f"{n} {v[0]:g}({m(v[1])})"
                                   for n, v in nodes.items() if v is not None))
+    print("  " + flip_summary(find_flip(gex, S), S))
     top = sorted(gex.items(), key=lambda kv: abs(kv[1]), reverse=True)[:6]
     shown = {k for k, _ in top}
     # 节点档即使不在 |GEX| 前 6 也要列出来，报文要用

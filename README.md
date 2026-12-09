@@ -15,6 +15,14 @@ vertical ladder heatmap, and identifies the structural levels that matter intrad
 Only positive walls are treated as support or resistance. Negative walls are never
 called support: dealers hedge *with* the move there, so they don't hold price.
 
+It also marks the **gamma flip** — the +/− GEX boundary nearest spot, found by
+linear interpolation between adjacent strikes whose net GEX changes sign (the method
+from [gex-flip](https://github.com/Rouen007/gex-flip), not the cumulative-sum crossing).
+Each flip comes with a thickness score, a robustness re-check that drops strikes under 5%
+of the largest wall, and a count of sign changes within ±0.35% of spot. The flip
+describes the volatility regime, not direction: gex-flip's own backtest found
+no directional edge in it.
+
 It also emits a companion script that prints GEX alongside a Black-Scholes-modelled
 VEX (vanna) for cross-confirmation.
 
@@ -55,7 +63,7 @@ your `PATH`.
 python3 scripts/report_gv.py
 ```
 
-Prints GEX + VEX numbers per strike — the four nodes (King / Floor / Ceiling / Accel) and the levels around spot.
+Prints GEX + VEX numbers per strike — the four nodes (King / Floor / Ceiling / Accel), the gamma flip with its quality checks, and the levels around spot.
 
 ```bash
 python3 scripts/heatseeker_gex.py
