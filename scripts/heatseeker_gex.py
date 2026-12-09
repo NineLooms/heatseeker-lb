@@ -36,7 +36,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
@@ -133,13 +133,23 @@ def get_spot(code: str) -> float:
     return float(d[0]["last"])
 
 
+
+def us_session_date(now=None):
+    """美股「当前交易日」：美东日期，16:00 收盘后顺延一天。
+
+    本机日期不行（北京过午夜美东仍在盘中，会跳过当天到期）；只换时区也不行
+    （美东收盘后到午夜、北京约 05:00–13:00，会选到已到期合约）。
+    半日市 13:00 收盘，13:00–16:00 仍算当天（一年几天，已知缺口）。
+    """
+    t = (now or datetime.now(ZoneInfo("America/New_York"))).astimezone(ZoneInfo("America/New_York"))
+    return t.date() + timedelta(days=1) if t.hour >= 16 else t.date()
+
 def nearest_expiry(code: str) -> str:
     s = _serve()
     if s is not None:
         return s.nearest_expiry(code)
     d = lb_json(["option", "chain", f"{code}.US"])
-    # 美东日期：北京时间过午夜后本机已是次日，美股仍在当天盘中
-    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    today = us_session_date().isoformat()   # 美东交易日，收盘后顺延
     exps = sorted(r["expiry_date"] for r in d if r.get("expiry_date"))
     future = [e for e in exps if e >= today]
     if not future:
