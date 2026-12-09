@@ -37,6 +37,7 @@ import sys
 import time
 from collections import defaultdict
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import pandas as pd
@@ -137,7 +138,8 @@ def nearest_expiry(code: str) -> str:
     if s is not None:
         return s.nearest_expiry(code)
     d = lb_json(["option", "chain", f"{code}.US"])
-    today = date.today().isoformat()
+    # 美东日期：北京时间过午夜后本机已是次日，美股仍在当天盘中
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
     exps = sorted(r["expiry_date"] for r in d if r.get("expiry_date"))
     future = [e for e in exps if e >= today]
     if not future:
@@ -314,7 +316,99 @@ def node_tags(k: float, nodes: dict) -> list[str]:
     return out
 
 
-def build_story(spot, local_gex, nodes) -> str:
+# ── Gamma Flip（正负分界）────────────────────────────────────────────
+# 算法照 github.com/Rouen007/gex-flip：相邻两档 net GEX 符号相反处线性插值，
+# 多个零点取离现价最近的；它在 SPX 上与夜航社官方 gammaFlip 100% 一致。
+# 不用「累加和穿零」——远处大仓位会冲淡现价附近的结构（SPX 中位误差 19 点）。
+# 同一研究的回测：flip 对涨跌方向零信息量；唯一显著的是现价附近翻转点个数
+# 与早盘「走不走得出单边」相关（SPX、n 小、SPY/QQQ 未验证）。只描述，不预测。
+FLIP_NEAR_PCT = 0.35     # 「附近」= 现价 ±0.35%（≈ 原研究 SPX ±25 点）
+FLIP_FRAGMENTED = 20     # 翻转点多于此数 = 结构破碎，最近翻转点只是贴着现价，不当价位
+
+
+def _crossings(items: list) -> list:
+    """items 已按行权价升序：[(k, v)]。返回 [(x, k0, k1, v0, v1)]。"""
+    out = []
+    for (k0, v0), (k1, v1) in zip(items, items[1:]):
+        if v0 == 0 or v1 == 0 or v0 * v1 > 0:
+            continue
+        out.append((k0 + (k1 - k0) * (-v0) / (v1 - v0), k0, k1, v0, v1))
+    return out
+
+
+def find_flip(levels: dict, spot: float) -> dict:
+    """levels: {strike: net_gex}。返回 flip 及可信度指标；没有翻转时 flip=None。
+
+    thick  = 夹住 flip 两档中较大的 |GEX| ÷ 全窗口最大 |GEX|（%）：<5% 是小单撑出来的噪音
+    robust = 只留 |GEX| ≥ 最大值 5% 的档后重算的 flip；None = 过滤后翻转消失（假位）
+    n_near = 现价 ±FLIP_NEAR_PCT% 内的翻转点个数（结构碎不碎）
+    """
+    items = sorted((float(k), float(v)) for k, v in levels.items())
+    cs = _crossings(items)
+    w = spot * FLIP_NEAR_PCT / 100
+    res = {"flip": None, "n_total": len(cs), "window": w,
+           "n_near": sum(1 for c in cs if abs(c[0] - spot) <= w),
+           "fragmented": len(cs) > FLIP_FRAGMENTED}
+    if not cs:
+        return res
+    mx = max(abs(v) for _, v in items) or 1.0
+    x, k0, k1, v0, v1 = min(cs, key=lambda c: abs(c[0] - spot))
+    thick = max(abs(v0), abs(v1)) / mx * 100
+    rc = _crossings([kv for kv in items if abs(kv[1]) >= mx * 0.05])
+    res.update(
+        flip=x, k0=k0, k1=k1, v0=v0, v1=v1, thick=thick,
+        thick_label="厚" if thick >= 20 else ("中等" if thick >= 5 else "薄"),
+        robust=min((c[0] for c in rc), key=lambda z: abs(z - spot)) if rc else None)
+    return res
+
+
+def flip_summary(f: dict, spot: float) -> str:
+    """一行纯文本（stdout / report_gv 共用）。"""
+    near = f"现价±{f['window']:.2f}内翻转点 {f['n_near']} 个（全窗口 {f['n_total']}）"
+    if f["flip"] is None:
+        return f"FLIP 无（窗口内 GEX 不翻转，结构单向） · {near}"
+    if f["fragmented"]:
+        return f"FLIP 不报（结构破碎，最近翻转点 {f['flip']:.2f} 贴着现价） · {near}"
+    side = "上方" if spot > f["flip"] else "下方"
+    rob = ("过滤小单后消失=假位" if f["robust"] is None else
+           f"稳健值 {f['robust']:.2f}" + ("" if abs(f["robust"] - f["flip"]) / spot * 100 <= 1
+                                         else "（偏离>1%，不稳）"))
+    return (f"FLIP {f['flip']:.2f}（{f['k0']:g}↔{f['k1']:g}，现价在其{side}，"
+            f"厚度 {f['thick']:.0f}% {f['thick_label']}，{rob}） · {near}")
+
+
+def flip_story(f: dict, spot: float) -> str:
+    """HTML 解读段。"""
+    near_word = ("结构干净" if f["n_near"] == 0 else
+                 "有少量翻转" if f["n_near"] <= 2 else "结构破碎")
+    near = (f'<p>现价 ±{f["window"]:.2f}（±{FLIP_NEAR_PCT}%）内有 <b>{f["n_near"]} 个</b>'
+            f'正负翻转点 → {near_word}。</p>')
+    if f["flip"] is None:
+        head = ('<p><b>FLIP</b>：窗口内 GEX 没有正负翻转，结构单向，没有分界价位。</p>')
+    elif f["fragmented"]:
+        head = (f'<p><b>FLIP</b>：窗口内有 {f["n_total"]} 个正负翻转点，结构破碎，'
+                f'离现价最近的 {f["flip"]:.2f} 只是贴着现价，不当作价位。</p>')
+    else:
+        pos_side = "上方" if f["v1"] > 0 else "下方"
+        side = "上方" if spot > f["flip"] else "下方"
+        warn = ""
+        if f["thick"] < 5:
+            warn = "夹住它的两档都很小，是噪音，不当作价位。"
+        elif f["robust"] is None:
+            warn = "只留 ≥ 最大值 5% 的档后翻转消失，是假位。"
+        elif abs(f["robust"] - f["flip"]) / spot * 100 > 1:
+            warn = f"过滤小单后跑到 {f['robust']:.2f}，位置不稳。"
+        head = (f'<p><b>FLIP {f["flip"]:.2f}</b>：离现价最近的正负分界，'
+                f'夹在 {f["k0"]:g}（{fmt_money(f["v0"])}）和 {f["k1"]:g}（{fmt_money(f["v1"])}）之间，'
+                f'正值在其{pos_side}；现价在 FLIP {side} {abs(spot - f["flip"]):.2f}。'
+                f'厚度 {f["thick"]:.0f}%（{f["thick_label"]}）。{warn}</p>')
+    note = ('<p class="legend">FLIP 是正负 GEX 的分界，不是 ACCEL（最强负墙），也不指方向。'
+            '翻转点个数参考 gex-flip 的 SPX 回测：附近翻转点越多，早盘越容易走出单边'
+            '（与涨跌无关；样本小，SPY/QQQ 未验证）。</p>')
+    return head + near + note
+
+
+def build_story(spot, local_gex, nodes, flip=None) -> str:
     lines = []
     king, floor, ceil, accel = (nodes["KING"], nodes["FLOOR"],
                                 nodes["CEILING"], nodes["ACCEL"])
@@ -359,6 +453,8 @@ def build_story(spot, local_gex, nodes) -> str:
                      f'现价{side}最强负墙，翻转/加速位，不作支撑阻力。</p>')
 
     lines.append(f'<p>现价 {spot:.2f} 一带净 gamma <b>{fmt_money(local_gex)}</b> → <b>{regime}</b>。</p>')
+    if flip is not None:
+        lines.append(flip_story(flip, spot))
     lines.append('<p class="legend">绿 = 正 GEX（吸收波动，可作支撑/阻力）　·　'
                  '红紫 = 负 GEX（放大波动，翻转/加速位）　·　白 = 现价</p>')
     return f'<div class="story">{"".join(lines)}</div>'
@@ -379,6 +475,8 @@ def render_detail(name, spot, exp, gex_df: pd.DataFrame) -> str:
     vmax = float(gex_df["net_gex"].abs().max())
     nodes = find_nodes(dict(zip(gex_df["strike"], gex_df["net_gex"])), spot)
     spot_k = float(gex_df.iloc[(gex_df["strike"] - spot).abs().argmin()]["strike"])
+    flip = find_flip(dict(zip(gex_df["strike"], gex_df["net_gex"])), spot)
+    show_flip = flip["flip"] is not None and not flip["fragmented"]
 
     # Local regime = net GEX of the ±2 strikes around price (one strike is noisy).
     order = gex_df.reset_index(drop=True)
@@ -386,9 +484,14 @@ def render_detail(name, spot, exp, gex_df: pd.DataFrame) -> str:
     local_gex = float(order.iloc[max(0, pi - 2): pi + 3]["net_gex"].sum())
 
     rows_html = []
+    prev_k = None
     for _, r in gex_df.iterrows():
         k = float(r["strike"])
         g = float(r["net_gex"])
+        # FLIP 分隔线画在夹住它的两档之间（与行的升降序无关）
+        if show_flip and prev_k is not None and {prev_k, k} == {flip["k0"], flip["k1"]}:
+            rows_html.append(f'<div class="fliprow"><span>FLIP {flip["flip"]:.2f}</span></div>')
+        prev_k = k
         color = value_color(g, vmax)
         fg = text_on(color)
         names = node_tags(k, nodes)
@@ -404,7 +507,7 @@ def render_detail(name, spot, exp, gex_df: pd.DataFrame) -> str:
             f'<span class="dv">{fmt_money(g)}</span>'
             f'<span class="tags">{"".join(tags)}</span></div>')
 
-    story = build_story(spot, local_gex, nodes)
+    story = build_story(spot, local_gex, nodes, flip)
     return (
         f'<section class="ticker">'
         f'<div class="thead">{name} <span class="g">GEX</span> · spot {spot:.2f} '
@@ -447,6 +550,10 @@ PAGE = """<!DOCTYPE html>
   .tags {{ display: flex; gap: 4px; justify-content: flex-end; }}
   .t-floor, .t-ceiling {{ background: #0a1216; color: var(--gold); border: 1px solid var(--gold); }}
   .t-accel {{ background: rgba(0,0,0,.4); color: #f0abfc; border: 1px solid #d946ef; }}
+  .fliprow {{ position: relative; height: 0; border-top: 2px dashed var(--cyan); z-index: 2; }}
+  .fliprow span {{ position: absolute; left: 70px; top: -10px; background: var(--bg);
+    color: var(--cyan); font: 800 10px "SF Mono", Menlo, monospace; letter-spacing: .4px;
+    padding: 2px 7px; border: 1px solid var(--cyan); border-radius: 10px; }}
   .story {{ padding: 14px 16px; border-top: 1px solid var(--axis); font-size: 12.5px;
     line-height: 1.55; }}
   .story p {{ margin: 0 0 8px; color: #cfe3de; }}
@@ -456,7 +563,7 @@ PAGE = """<!DOCTYPE html>
 </style></head>
 <body>
   <h1>🎯 末日大盘期权 — NetGEX <span style="color:var(--dim);font-size:12px">· 0DTE · GEX per $1 move (call+ / put−)</span></h1>
-  <div class="sub">{generated} · ±{n} strikes · ★KING = largest |GEX| (either sign) · FLOOR / CEILING = strongest +GEX below / above spot · ACCEL = strongest −GEX (flip / acceleration, not support or resistance) · VEX/vanna not included (no Longbridge data)</div>
+  <div class="sub">{generated} · ±{n} strikes · ★KING = largest |GEX| (either sign) · FLOOR / CEILING = strongest +GEX below / above spot · ACCEL = strongest −GEX (acceleration, not support or resistance) · FLIP = +/− GEX boundary nearest spot (dashed line; describes volatility regime, not direction) · VEX/vanna not included (no Longbridge data)</div>
   <div class="grid">{sections}</div>
 </body></html>
 """
@@ -487,6 +594,8 @@ def main() -> int:
             for nm, n in nodes.items():
                 if n is not None:
                     print(f"  {nm:<8}{n[0]:g}  {fmt_money(n[1])}")
+            print("  " + flip_summary(
+                find_flip(dict(zip(gex_df["strike"], gex_df["net_gex"])), spot), spot))
         sections.append(render_detail(name, spot, exp, gex_df))
 
     html = PAGE.format(
